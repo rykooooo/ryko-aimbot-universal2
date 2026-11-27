@@ -1,0 +1,1962 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local LocalizationService = game:GetService("LocalizationService")
+local Lighting = game:GetService("Lighting")
+local Stats = game:GetService("Stats")
+local UserInputService = game:GetService("UserInputService")
+local Camera = workspace.CurrentCamera
+local LocalPlayer = Players.LocalPlayer
+
+-- Carregando WindUI com segurança
+local WindUI
+local ok, err = pcall(function()
+	WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+end)
+
+if not ok or not WindUI then
+	warn("Falha ao carregar WindUI:", err)
+	return
+end
+
+local Config = {
+	Enabled = true,
+	Boxes = true,
+	Names = true,
+	Distance = true,
+	Tracers = true,
+	HealthBar = true,
+	TeamCheck = false,
+	MaxDistance = 2000,
+	AccentColor = Color3.fromRGB(168, 85, 247),
+	TracerOriginBottom = true
+}
+
+local PlayerConfig = {
+	SelectedPlayer = nil,
+	Spectate = false,
+	LoopTeleport = false,
+	WalkSpeed = 16,
+	JumpPower = 50,
+	SpeedEnabled = false,
+	JumpEnabled = false,
+	Noclip = false,
+	Fly = false,
+	FlySpeed = 60
+}
+
+local AimConfig = {
+	Enabled = false,
+	LockActive = false,
+	ShowFOV = true,
+	FOVRadius = 120,
+	Smoothness = 0.85,
+	TargetPart = "Head",
+	TeamCheck = false,
+	WallCheck = false,
+	MaxDistance = 1500
+}
+
+local RegionConfig = {
+	CountryCode = "BR",
+	CountryName = "Brasil",
+	Flag = "🇧🇷",
+	ManualOverride = "Auto" -- "Auto", "BR", "US", "PT", "AR", "GB", "JP", "DE"
+}
+
+local PerfConfig = {
+	FloatingStats = true,
+	FPSBoost = false,
+	FullBright = false,
+	CurrentFPS = 60,
+	CurrentPing = 0
+}
+
+local ESPObjects = {}
+local FlyBV, FlyBG
+local AimToggleGui, AimLockButton
+local StatsFloatingGui, StatsFloatingButton
+local LockedTarget = nil
+local isSyncingUI = false
+local UIRefs = {}
+
+local RegionCatalog = {
+	BR = { Name = "Brasil", Flag = "🇧🇷" },
+	US = { Name = "Estados Unidos", Flag = "🇺🇸" },
+	PT = { Name = "Portugal", Flag = "🇵🇹" },
+	AR = { Name = "Argentina", Flag = "🇦🇷" },
+	GB = { Name = "Reino Unido", Flag = "🇬🇧" },
+	JP = { Name = "Japão", Flag = "🇯🇵" },
+	DE = { Name = "Alemanha", Flag = "🇩🇪" },
+	CA = { Name = "Canadá", Flag = "🇨🇦" },
+	MX = { Name = "México", Flag = "🇲🇽" },
+	FR = { Name = "França", Flag = "🇫🇷" },
+	ES = { Name = "Espanha", Flag = "🇪🇸" }
+}
+
+local ManualRegionOptions = {
+	"Auto",
+	"Brasil (BR)",
+	"Estados Unidos (US)",
+	"Portugal (PT)",
+	"Argentina (AR)",
+	"Reino Unido (GB)",
+	"Japão (JP)",
+	"Alemanha (DE)"
+}
+
+-- Círculo de FOV
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 1.5
+fovCircle.NumSides = 64
+fovCircle.Filled = false
+fovCircle.Color = Config.AccentColor
+fovCircle.Visible = false
+
+local function safeSetUI(element, value)
+	if not element then return end
+	if element.Set then
+		pcall(function()
+			element:Set(value)
+		end)
+	elseif element.SetValue then
+		pcall(function()
+			element:SetValue(value)
+		end)
+	end
+end
+
+local function formatRegionDisplay()
+	return string.format("%s %s (%s)", RegionConfig.Flag, RegionConfig.CountryName, RegionConfig.CountryCode)
+end
+
+local function updateRegionParagraphs()
+	local infoText = string.format(
+		"Região: %s\nFPS: %d  |  Ping: %dms\nModo: %s",
+		formatRegionDisplay(),
+		PerfConfig.CurrentFPS,
+		PerfConfig.CurrentPing,
+		RegionConfig.ManualOverride == "Auto" and "Detecção Automática" or "Manual"
+	)
+
+	if UIRefs.RegionStatusParagraph and UIRefs.RegionStatusParagraph.SetDesc then
+		pcall(function()
+			UIRefs.RegionStatusParagraph:SetDesc(infoText)
+		end)
+	elseif UIRefs.RegionStatusParagraph and UIRefs.RegionStatusParagraph.Set then
+		pcall(function()
+			UIRefs.RegionStatusParagraph:Set({
+				Title = "Status da Região",
+				Desc = infoText
+			})
+		end)
+	end
+
+	local perfText = string.format(
+		"FPS Atual: %d  |  Ping Atual: %dms\nRegião Detectada: %s",
+		PerfConfig.CurrentFPS,
+		PerfConfig.CurrentPing,
+		formatRegionDisplay()
+	)
+
+	if UIRefs.PerfMonitorParagraph and UIRefs.PerfMonitorParagraph.SetDesc then
+		pcall(function()
+			UIRefs.PerfMonitorParagraph:SetDesc(perfText)
+		end)
+	elseif UIRefs.PerfMonitorParagraph and UIRefs.PerfMonitorParagraph.Set then
+		pcall(function()
+			UIRefs.PerfMonitorParagraph:Set({
+				Title = "Monitor em Tempo Real",
+				Desc = perfText
+			})
+		end)
+	end
+end
+
+local function applyCountryCode(code)
+	local upper = tostring(code or "BR"):upper()
+	local entry = RegionCatalog[upper]
+	if entry then
+		RegionConfig.CountryCode = upper
+		RegionConfig.CountryName = entry.Name
+		RegionConfig.Flag = entry.Flag
+	else
+		RegionConfig.CountryCode = upper
+		RegionConfig.CountryName = upper
+		RegionConfig.Flag = "🌍"
+	end
+	updateRegionParagraphs()
+end
+
+local function extractCodeFromOption(optionText)
+	if not optionText or optionText == "Auto" then
+		return "Auto"
+	end
+	local code = tostring(optionText):match("%((%a%a)%)")
+	return code and code:upper() or "Auto"
+end
+
+local function detectRegionFromService()
+	local detectedCode = nil
+
+	pcall(function()
+		local code = LocalizationService:GetCountryRegionForPlayerAsync(LocalPlayer)
+		if type(code) == "string" and #code >= 2 then
+			detectedCode = code:sub(1, 2):upper()
+		end
+	end)
+
+	if not detectedCode then
+		local locale = tostring(LocalPlayer.LocaleId or "")
+		local suffix = locale:match("%-([%a]+)$") or locale:match("_([%a]+)$")
+		if suffix and #suffix >= 2 then
+			detectedCode = suffix:sub(1, 2):upper()
+		elseif locale:lower():find("pt") then
+			detectedCode = "BR"
+		elseif locale:lower():find("en") then
+			detectedCode = "US"
+		else
+			detectedCode = "BR"
+		end
+	end
+
+	return detectedCode
+end
+
+local function refreshRegion(forceAuto)
+	if forceAuto then
+		RegionConfig.ManualOverride = "Auto"
+		isSyncingUI = true
+		safeSetUI(UIRefs.RegionOverrideDropdown, "Auto")
+		isSyncingUI = false
+	end
+
+	if RegionConfig.ManualOverride ~= "Auto" then
+		applyCountryCode(RegionConfig.ManualOverride)
+	else
+		local code = detectRegionFromService()
+		applyCountryCode(code)
+	end
+end
+
+local function getCurrentPingMs()
+	local pingMs = 0
+	pcall(function()
+		local perfItem = Stats:FindFirstChild("PerformanceStats")
+		if perfItem then
+			local pingStat = perfItem:FindFirstChild("Ping")
+			if pingStat and type(pingStat.GetValue) == "function" then
+				pingMs = math.floor(tonumber(pingStat:GetValue()) or 0)
+			end
+		end
+		if pingMs <= 0 and Stats.Network and Stats.Network.ServerStatsItem then
+			local dataPing = Stats.Network.ServerStatsItem:FindFirstChild("Data Ping")
+			if dataPing and type(dataPing.GetValue) == "function" then
+				pingMs = math.floor(tonumber(dataPing:GetValue()) or 0)
+			end
+		end
+	end)
+	return math.max(0, pingMs)
+end
+
+-- Botão flutuante móvel (arrastável no touch) de FPS & Ping
+local function setFloatingStatsVisible(visible)
+	PerfConfig.FloatingStats = visible == true
+	if StatsFloatingGui then
+		StatsFloatingGui.Enabled = PerfConfig.FloatingStats
+	end
+end
+
+local function updateFloatingStatsText()
+	if StatsFloatingButton then
+		StatsFloatingButton.Text = string.format("FPS: %d | %dms", PerfConfig.CurrentFPS, PerfConfig.CurrentPing)
+	end
+end
+
+local function makeDraggableFrame(guiObject)
+	local dragging = false
+	local dragInput = nil
+	local dragStart = nil
+	local startPos = nil
+
+	guiObject.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = guiObject.Position
+			dragInput = input
+
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	guiObject.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput and dragStart and startPos then
+			local delta = input.Position - dragStart
+			guiObject.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+local function createFloatingStatsButton()
+	local parentGui = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
+	local old = parentGui:FindFirstChild("RykoHub_StatsFloatingGui")
+	if old then old:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "RykoHub_StatsFloatingGui"
+	gui.ResetOnSpawn = false
+	gui.Enabled = PerfConfig.FloatingStats
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = parentGui
+	StatsFloatingGui = gui
+
+	local btn = Instance.new("TextButton")
+	btn.Name = "StatsBadge"
+	btn.Size = UDim2.new(0, 142, 0, 34)
+	btn.Position = UDim2.new(0.5, -71, 0, 10)
+	btn.BackgroundColor3 = Color3.fromRGB(16, 14, 24)
+	btn.BackgroundTransparency = 0.12
+	btn.TextColor3 = Color3.fromRGB(245, 243, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.Text = "FPS: 60 | 0ms"
+	btn.AutoButtonColor = false
+	btn.Parent = gui
+	StatsFloatingButton = btn
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = btn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Config.AccentColor
+	stroke.Thickness = 1.5
+	stroke.Parent = btn
+
+	makeDraggableFrame(btn)
+end
+
+createFloatingStatsButton()
+
+-- FPS Boost & Full Bright
+local OriginalLighting = {
+	Brightness = Lighting.Brightness,
+	GlobalShadows = Lighting.GlobalShadows,
+	Ambient = Lighting.Ambient,
+	OutdoorAmbient = Lighting.OutdoorAmbient,
+	FogEnd = Lighting.FogEnd,
+	EnvironmentSpecularScale = pcall(function() return Lighting.EnvironmentSpecularScale end) and Lighting.EnvironmentSpecularScale or nil,
+	EnvironmentDiffuseScale = pcall(function() return Lighting.EnvironmentDiffuseScale end) and Lighting.EnvironmentDiffuseScale or nil
+}
+
+local SavedAtmospheres = {}
+
+local function setFullBright(enabled)
+	PerfConfig.FullBright = enabled == true
+	if PerfConfig.FullBright then
+		pcall(function()
+			Lighting.GlobalShadows = false
+			Lighting.Brightness = 2.2
+			Lighting.Ambient = Color3.fromRGB(185, 185, 195)
+			Lighting.OutdoorAmbient = Color3.fromRGB(185, 185, 195)
+			Lighting.FogEnd = 100000
+			if Lighting:FindFirstChild("EnvironmentSpecularScale") ~= nil then
+				Lighting.EnvironmentSpecularScale = 0
+			end
+			if Lighting:FindFirstChild("EnvironmentDiffuseScale") ~= nil then
+				Lighting.EnvironmentDiffuseScale = 0
+			end
+			for _, obj in ipairs(Lighting:GetChildren()) do
+				if obj:IsA("Atmosphere") then
+					SavedAtmospheres[obj] = obj.Parent
+					obj.Parent = nil
+				end
+			end
+		end)
+	else
+		pcall(function()
+			Lighting.GlobalShadows = OriginalLighting.GlobalShadows
+			Lighting.Brightness = OriginalLighting.Brightness
+			Lighting.Ambient = OriginalLighting.Ambient
+			Lighting.OutdoorAmbient = OriginalLighting.OutdoorAmbient
+			Lighting.FogEnd = OriginalLighting.FogEnd
+			if OriginalLighting.EnvironmentSpecularScale ~= nil then
+				Lighting.EnvironmentSpecularScale = OriginalLighting.EnvironmentSpecularScale
+			end
+			if OriginalLighting.EnvironmentDiffuseScale ~= nil then
+				Lighting.EnvironmentDiffuseScale = OriginalLighting.EnvironmentDiffuseScale
+			end
+			for atm, oldParent in pairs(SavedAtmospheres) do
+				if atm and oldParent then
+					atm.Parent = oldParent
+				end
+			end
+			table.clear(SavedAtmospheres)
+		end)
+	end
+end
+
+local function applyFPSBoost()
+	PerfConfig.FPSBoost = true
+
+	pcall(function()
+		settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+	end)
+
+	if not PerfConfig.FullBright then
+		pcall(function()
+			Lighting.GlobalShadows = false
+		end)
+	end
+
+	pcall(function()
+		if workspace:FindFirstChildOfClass("Terrain") then
+			local terrain = workspace:FindFirstChildOfClass("Terrain")
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			terrain.WaterTransparency = 0.2
+		end
+	end)
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Beam") or desc:IsA("Fire") or desc:IsA("Smoke") or desc:IsA("Sparkles") then
+			pcall(function()
+				desc.Enabled = false
+			end)
+		elseif desc:IsA("BasePart") then
+			pcall(function()
+				desc.CastShadow = false
+				if desc.Material == Enum.Material.Glass or desc.Material == Enum.Material.Neon then
+					desc.Material = Enum.Material.SmoothPlastic
+				end
+			end)
+		elseif desc:IsA("Decal") or desc:IsA("Texture") then
+			pcall(function()
+				desc.Transparency = math.max(desc.Transparency, 0.5)
+			end)
+		end
+	end
+end
+
+local function setTeamCheck(state)
+	local enabled = state == true
+	Config.TeamCheck = enabled
+	AimConfig.TeamCheck = enabled
+
+	if isSyncingUI then return end
+	isSyncingUI = true
+	safeSetUI(UIRefs.AimTeamToggle, enabled)
+	safeSetUI(UIRefs.ConfigTeamToggle, enabled)
+	isSyncingUI = false
+end
+
+local function getHealthColor(ratio)
+	ratio = math.clamp(ratio, 0, 1)
+	if ratio > 0.5 then
+		local t = (1 - ratio) * 2
+		return Color3.fromRGB(math.floor(40 + 215 * t), math.floor(220 + 15 * t), 70)
+	else
+		local t = ratio * 2
+		return Color3.fromRGB(245, math.floor(55 + 180 * t), 65)
+	end
+end
+
+local function createESP(player)
+	if player == LocalPlayer or ESPObjects[player] then return end
+
+	local box = Drawing.new("Square")
+	box.Thickness = 1.5
+	box.Filled = false
+	box.Color = Config.AccentColor
+	box.Visible = false
+
+	local label = Drawing.new("Text")
+	label.Size = 14
+	label.Center = true
+	label.Outline = true
+	label.Color = Color3.fromRGB(255, 255, 255)
+	label.Visible = false
+
+	local tracer = Drawing.new("Line")
+	tracer.Thickness = 1.3
+	tracer.Color = Config.AccentColor
+	tracer.Visible = false
+
+	local healthOutline = Drawing.new("Square")
+	healthOutline.Thickness = 1
+	healthOutline.Filled = true
+	healthOutline.Color = Color3.fromRGB(12, 12, 16)
+	healthOutline.Visible = false
+
+	local healthFill = Drawing.new("Square")
+	healthFill.Thickness = 1
+	healthFill.Filled = true
+	healthFill.Color = Color3.fromRGB(40, 220, 70)
+	healthFill.Visible = false
+
+	ESPObjects[player] = {
+		Box = box,
+		Label = label,
+		Tracer = tracer,
+		HealthOutline = healthOutline,
+		HealthFill = healthFill
+	}
+end
+
+local function hideESP(data)
+	data.Box.Visible = false
+	data.Label.Visible = false
+	data.Tracer.Visible = false
+	data.HealthOutline.Visible = false
+	data.HealthFill.Visible = false
+end
+
+local function removeESP(player)
+	if LockedTarget == player then
+		LockedTarget = nil
+	end
+	local data = ESPObjects[player]
+	if data then
+		data.Box:Remove()
+		data.Label:Remove()
+		data.Tracer:Remove()
+		data.HealthOutline:Remove()
+		data.HealthFill:Remove()
+		ESPObjects[player] = nil
+	end
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	createESP(plr)
+end
+
+Players.PlayerAdded:Connect(createESP)
+
+-- Botão flutuante touch-friendly para Aimbot mobile
+local function setAimButtonVisible(visible)
+	if AimToggleGui then
+		AimToggleGui.Enabled = visible
+	end
+	if not visible then
+		AimConfig.LockActive = false
+		LockedTarget = nil
+		if AimLockButton then
+			AimLockButton.Text = "AIM LOCK: OFF"
+			AimLockButton.BackgroundColor3 = Color3.fromRGB(18, 16, 26)
+		end
+	end
+end
+
+local function createAimMobileButton()
+	local parentGui = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
+	local old = parentGui:FindFirstChild("RykoHub_AimButtonGui")
+	if old then old:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "RykoHub_AimButtonGui"
+	gui.ResetOnSpawn = false
+	gui.Enabled = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = parentGui
+	AimToggleGui = gui
+
+	local btn = Instance.new("TextButton")
+	btn.Name = "AimLockButton"
+	btn.Size = UDim2.new(0, 124, 0, 42)
+	btn.Position = UDim2.new(1, -140, 0.55, 0)
+	btn.BackgroundColor3 = Color3.fromRGB(18, 16, 26)
+	btn.TextColor3 = Color3.fromRGB(245, 243, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 13
+	btn.Text = "AIM LOCK: OFF"
+	btn.AutoButtonColor = true
+	btn.Parent = gui
+	AimLockButton = btn
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = btn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Config.AccentColor
+	stroke.Thickness = 1.6
+	stroke.Parent = btn
+
+	btn.MouseButton1Click:Connect(function()
+		AimConfig.LockActive = not AimConfig.LockActive
+		if not AimConfig.LockActive then
+			LockedTarget = nil
+		end
+		btn.Text = AimConfig.LockActive and "AIM LOCK: ON" or "AIM LOCK: OFF"
+		btn.BackgroundColor3 = AimConfig.LockActive and Color3.fromRGB(68, 28, 118) or Color3.fromRGB(18, 16, 26)
+	end)
+end
+
+createAimMobileButton()
+
+-- Resolve posição/parte do corpo para R6 e R15
+local function getAimTargetData(char, mode, screenCenter)
+	if not char then return nil, nil end
+
+	local head = char:FindFirstChild("Head")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or root
+
+	if mode == "Head" then
+		local part = head or torso
+		return part and part.Position or nil, part
+	end
+
+	if mode == "Neck" then
+		local refPart = head or torso
+		if not refPart then return nil, nil end
+
+		local neckPos
+		if head and torso then
+			neckPos = head.Position:Lerp(torso.Position, 0.55)
+		elseif head then
+			neckPos = head.Position - Vector3.new(0, head.Size.Y * 0.65, 0)
+		else
+			neckPos = torso.Position + Vector3.new(0, torso.Size.Y * 0.45, 0)
+		end
+
+		return neckPos, refPart
+	end
+
+	if mode == "Torso" then
+		return torso and torso.Position or nil, torso
+	end
+
+	if mode == "Arms" then
+		local candidates = {
+			char:FindFirstChild("LeftArm"),
+			char:FindFirstChild("RightArm"),
+			char:FindFirstChild("LeftLowerArm"),
+			char:FindFirstChild("RightLowerArm"),
+			char:FindFirstChild("LeftHand"),
+			char:FindFirstChild("RightHand")
+		}
+
+		local bestPart = nil
+		local bestDist = math.huge
+
+		for _, part in ipairs(candidates) do
+			if part and part:IsA("BasePart") then
+				local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
+				if onScreen and sp.Z > 0 then
+					local d = (Vector2.new(sp.X, sp.Y) - screenCenter).Magnitude
+					if d < bestDist then
+						bestDist = d
+						bestPart = part
+					end
+				elseif not bestPart then
+					bestPart = part
+				end
+			end
+		end
+
+		local fallback = bestPart or torso or root
+		return fallback and fallback.Position or nil, fallback
+	end
+
+	if mode == "Legs" then
+		local candidates = {
+			char:FindFirstChild("LeftLeg"),
+			char:FindFirstChild("RightLeg"),
+			char:FindFirstChild("LeftLowerLeg"),
+			char:FindFirstChild("RightLowerLeg"),
+			char:FindFirstChild("LeftFoot"),
+			char:FindFirstChild("RightFoot")
+		}
+
+		local bestPart = nil
+		local bestDist = math.huge
+
+		for _, part in ipairs(candidates) do
+			if part and part:IsA("BasePart") then
+				local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
+				if onScreen and sp.Z > 0 then
+					local d = (Vector2.new(sp.X, sp.Y) - screenCenter).Magnitude
+					if d < bestDist then
+						bestDist = d
+						bestPart = part
+					end
+				elseif not bestPart then
+					bestPart = part
+				end
+			end
+		end
+
+		local fallback = bestPart or root or torso
+		return fallback and fallback.Position or nil, fallback
+	end
+
+	local fallback = head or torso or root
+	return fallback and fallback.Position or nil, fallback
+end
+
+local function isPositionVisible(targetPos, checkPart, targetChar)
+	if not AimConfig.WallCheck or not targetPos then return true end
+
+	local origin = Camera.CFrame.Position
+	local direction = targetPos - origin
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+
+	local ignoreList = {}
+	if LocalPlayer.Character then
+		table.insert(ignoreList, LocalPlayer.Character)
+	end
+	if targetChar then
+		table.insert(ignoreList, targetChar)
+	end
+	params.FilterDescendantsInstances = ignoreList
+
+	local result = workspace:Raycast(origin, direction, params)
+	if not result then
+		return true
+	end
+
+	if checkPart and result.Instance:IsDescendantOf(targetChar) then
+		return true
+	end
+
+	return false
+end
+
+local function isPlayerValidTarget(player)
+	if not player or player == LocalPlayer or not player.Parent then
+		return false
+	end
+	local sameTeam = AimConfig.TeamCheck and player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team
+	if sameTeam then
+		return false
+	end
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and (char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart"))
+	if not hum or hum.Health <= 0 or not root then
+		return false
+	end
+	local worldDist = (Camera.CFrame.Position - root.Position).Magnitude
+	if worldDist > AimConfig.MaxDistance then
+		return false
+	end
+	return true
+end
+
+local function findBestTargetInFOV(screenCenter)
+	local bestPlayer = nil
+	local shortestScreenDist = AimConfig.FOVRadius
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if isPlayerValidTarget(player) then
+			local char = player.Character
+			local aimPos, checkPart = getAimTargetData(char, AimConfig.TargetPart, screenCenter)
+			if aimPos then
+				local screenPos, onScreen = Camera:WorldToViewportPoint(aimPos)
+				if onScreen and screenPos.Z > 0 then
+					local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - screenCenter).Magnitude
+					if screenDist <= shortestScreenDist and isPositionVisible(aimPos, checkPart, char) then
+						shortestScreenDist = screenDist
+						bestPlayer = player
+					end
+				end
+			end
+		end
+	end
+
+	return bestPlayer
+end
+
+-- Helpers da aba Player
+local function getPlayerNames()
+	local list = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			table.insert(list, plr.Name)
+		end
+	end
+	table.sort(list)
+	return list
+end
+
+local function getTargetPlayer()
+	if not PlayerConfig.SelectedPlayer then return nil end
+	return Players:FindFirstChild(PlayerConfig.SelectedPlayer)
+end
+
+local function teleportToPlayer(targetPlayer)
+	if not targetPlayer then return false end
+	local myChar = LocalPlayer.Character
+	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+	local targetChar = targetPlayer.Character
+	local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+
+	if myRoot and targetRoot then
+		myRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3.5)
+		return true
+	end
+	return false
+end
+
+local function stopFly()
+	if FlyBV then
+		FlyBV:Destroy()
+		FlyBV = nil
+	end
+	if FlyBG then
+		FlyBG:Destroy()
+		FlyBG = nil
+	end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.PlatformStand = false
+	end
+end
+
+local function startFly()
+	stopFly()
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not root or not hum then return end
+
+	hum.PlatformStand = true
+
+	FlyBV = Instance.new("BodyVelocity")
+	FlyBV.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+	FlyBV.Velocity = Vector3.zero
+	FlyBV.Parent = root
+
+	FlyBG = Instance.new("BodyGyro")
+	FlyBG.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+	FlyBG.P = 9e4
+	FlyBG.CFrame = root.CFrame
+	FlyBG.Parent = root
+end
+
+local function setNoclipState(enabled)
+	local char = LocalPlayer.Character
+	if not char then return end
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") then
+			part.CanCollide = not enabled
+		end
+	end
+end
+
+local function applyHumanoidStats()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+
+	if PlayerConfig.SpeedEnabled then
+		hum.WalkSpeed = PlayerConfig.WalkSpeed
+	end
+
+	if PlayerConfig.JumpEnabled then
+		if hum.UseJumpPower then
+			hum.JumpPower = PlayerConfig.JumpPower
+		else
+			hum.JumpHeight = math.clamp(PlayerConfig.JumpPower * 0.14, 1, 200)
+		end
+	end
+end
+
+-- Sistema de Salvar / Carregar / Deletar Configs
+local ConfigSystem = {
+	BaseFolder = "RykoHub_Full",
+	ConfigsFolder = "RykoHub_Full/configs",
+	InputName = "Padrao",
+	SelectedConfig = nil,
+	MemoryStore = {}
+}
+
+local hasFileSystem = (type(writefile) == "function")
+	and (type(readfile) == "function")
+	and (type(isfile) == "function")
+	and (type(listfiles) == "function")
+	and (type(delfile) == "function")
+
+local function ensureConfigFolders()
+	if not hasFileSystem then return end
+	if type(isfolder) == "function" and type(makefolder) == "function" then
+		if not isfolder(ConfigSystem.BaseFolder) then
+			pcall(makefolder, ConfigSystem.BaseFolder)
+		end
+		if not isfolder(ConfigSystem.ConfigsFolder) then
+			pcall(makefolder, ConfigSystem.ConfigsFolder)
+		end
+	end
+end
+
+ensureConfigFolders()
+
+local function sanitizeConfigName(rawName)
+	local clean = tostring(rawName or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	clean = clean:gsub("[^%w%-%_ ]", "")
+	if clean == "" then
+		clean = "Config_" .. os.date("%H%M%S")
+	end
+	return clean
+end
+
+local function getSavedConfigNames()
+	local names = {}
+	if hasFileSystem then
+		ensureConfigFolders()
+		local okList, files = pcall(listfiles, ConfigSystem.ConfigsFolder)
+		if okList and type(files) == "table" then
+			for _, filepath in ipairs(files) do
+				local fileName = tostring(filepath):match("([^/\\]+)$") or ""
+				local baseName = fileName:match("^(.+)%.json$")
+				if baseName and baseName ~= "" then
+					table.insert(names, baseName)
+				end
+			end
+		end
+	else
+		for k in pairs(ConfigSystem.MemoryStore) do
+			table.insert(names, k)
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+local function serializeCurrentConfig()
+	local c = Config.AccentColor
+	return {
+		ESP = {
+			Enabled = Config.Enabled,
+			Boxes = Config.Boxes,
+			Names = Config.Names,
+			Distance = Config.Distance,
+			Tracers = Config.Tracers,
+			HealthBar = Config.HealthBar,
+			TeamCheck = Config.TeamCheck,
+			MaxDistance = Config.MaxDistance,
+			AccentColor = { math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5) }
+		},
+		Aimbot = {
+			Enabled = AimConfig.Enabled,
+			ShowFOV = AimConfig.ShowFOV,
+			FOVRadius = AimConfig.FOVRadius,
+			Smoothness = AimConfig.Smoothness,
+			TargetPart = AimConfig.TargetPart,
+			TeamCheck = AimConfig.TeamCheck,
+			WallCheck = AimConfig.WallCheck,
+			MaxDistance = AimConfig.MaxDistance
+		},
+		Player = {
+			Fly = PlayerConfig.Fly,
+			FlySpeed = PlayerConfig.FlySpeed,
+			Noclip = PlayerConfig.Noclip,
+			SpeedEnabled = PlayerConfig.SpeedEnabled,
+			WalkSpeed = PlayerConfig.WalkSpeed,
+			JumpEnabled = PlayerConfig.JumpEnabled,
+			JumpPower = PlayerConfig.JumpPower
+		},
+		Region = {
+			CountryCode = RegionConfig.CountryCode,
+			ManualOverride = RegionConfig.ManualOverride
+		},
+		Performance = {
+			FloatingStats = PerfConfig.FloatingStats,
+			FPSBoost = PerfConfig.FPSBoost,
+			FullBright = PerfConfig.FullBright
+		}
+	}
+end
+
+local function syncAllUIFromState()
+	isSyncingUI = true
+
+	safeSetUI(UIRefs.EspEnabled, Config.Enabled)
+	safeSetUI(UIRefs.EspBoxes, Config.Boxes)
+	safeSetUI(UIRefs.EspHealth, Config.HealthBar)
+	safeSetUI(UIRefs.EspTracers, Config.Tracers)
+	safeSetUI(UIRefs.EspNames, Config.Names)
+
+	safeSetUI(UIRefs.AimEnabled, AimConfig.Enabled)
+	safeSetUI(UIRefs.AimFOVToggle, AimConfig.ShowFOV)
+	safeSetUI(UIRefs.AimFOVSlider, AimConfig.FOVRadius)
+	safeSetUI(UIRefs.AimSmoothSlider, AimConfig.Smoothness)
+	safeSetUI(UIRefs.AimPartDropdown, AimConfig.TargetPart)
+	safeSetUI(UIRefs.AimWallToggle, AimConfig.WallCheck)
+	safeSetUI(UIRefs.AimTeamToggle, AimConfig.TeamCheck)
+
+	safeSetUI(UIRefs.PlayerFlyToggle, PlayerConfig.Fly)
+	safeSetUI(UIRefs.PlayerFlySlider, PlayerConfig.FlySpeed)
+	safeSetUI(UIRefs.PlayerNoclipToggle, PlayerConfig.Noclip)
+	safeSetUI(UIRefs.PlayerSpeedToggle, PlayerConfig.SpeedEnabled)
+	safeSetUI(UIRefs.PlayerSpeedSlider, PlayerConfig.WalkSpeed)
+	safeSetUI(UIRefs.PlayerJumpToggle, PlayerConfig.JumpEnabled)
+	safeSetUI(UIRefs.PlayerJumpSlider, PlayerConfig.JumpPower)
+
+	safeSetUI(UIRefs.ConfigTeamToggle, Config.TeamCheck)
+	safeSetUI(UIRefs.ConfigMaxDistSlider, Config.MaxDistance)
+	safeSetUI(UIRefs.ConfigColorPicker, Config.AccentColor)
+
+	safeSetUI(UIRefs.PerfFloatingToggle, PerfConfig.FloatingStats)
+	safeSetUI(UIRefs.PerfFullBrightToggle, PerfConfig.FullBright)
+
+	isSyncingUI = false
+	updateRegionParagraphs()
+end
+
+local function applyLoadedData(data)
+	if type(data) ~= "table" then return end
+
+	if type(data.ESP) == "table" then
+		Config.Enabled = data.ESP.Enabled ~= false
+		Config.Boxes = data.ESP.Boxes ~= false
+		Config.Names = data.ESP.Names ~= false
+		Config.Distance = data.ESP.Distance ~= false
+		Config.Tracers = data.ESP.Tracers ~= false
+		Config.HealthBar = data.ESP.HealthBar ~= false
+		Config.TeamCheck = data.ESP.TeamCheck == true
+		Config.MaxDistance = tonumber(data.ESP.MaxDistance) or 2000
+		if type(data.ESP.AccentColor) == "table" and #data.ESP.AccentColor == 3 then
+			Config.AccentColor = Color3.fromRGB(
+				tonumber(data.ESP.AccentColor[1]) or 168,
+				tonumber(data.ESP.AccentColor[2]) or 85,
+				tonumber(data.ESP.AccentColor[3]) or 247
+			)
+		end
+	end
+
+	if type(data.Aimbot) == "table" then
+		AimConfig.Enabled = data.Aimbot.Enabled == true
+		AimConfig.ShowFOV = data.Aimbot.ShowFOV ~= false
+		AimConfig.FOVRadius = tonumber(data.Aimbot.FOVRadius) or 120
+		AimConfig.Smoothness = tonumber(data.Aimbot.Smoothness) or 0.85
+		AimConfig.TargetPart = tostring(data.Aimbot.TargetPart or "Head")
+		AimConfig.TeamCheck = data.Aimbot.TeamCheck == true
+		AimConfig.WallCheck = data.Aimbot.WallCheck == true
+		AimConfig.MaxDistance = tonumber(data.Aimbot.MaxDistance) or 1500
+		setAimButtonVisible(AimConfig.Enabled)
+	end
+
+	if type(data.Player) == "table" then
+		PlayerConfig.Fly = data.Player.Fly == true
+		PlayerConfig.FlySpeed = tonumber(data.Player.FlySpeed) or 60
+		if PlayerConfig.Fly then
+			startFly()
+		else
+			stopFly()
+		end
+
+		PlayerConfig.Noclip = data.Player.Noclip == true
+		if not PlayerConfig.Noclip then
+			setNoclipState(false)
+		end
+
+		PlayerConfig.SpeedEnabled = data.Player.SpeedEnabled == true
+		PlayerConfig.WalkSpeed = tonumber(data.Player.WalkSpeed) or 16
+		if not PlayerConfig.SpeedEnabled then
+			local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if hum then hum.WalkSpeed = 16 end
+		end
+
+		PlayerConfig.JumpEnabled = data.Player.JumpEnabled == true
+		PlayerConfig.JumpPower = tonumber(data.Player.JumpPower) or 50
+		if not PlayerConfig.JumpEnabled then
+			local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				if hum.UseJumpPower then
+					hum.JumpPower = 50
+				else
+					hum.JumpHeight = 7.2
+				end
+			end
+		end
+	end
+
+	if type(data.Region) == "table" then
+		RegionConfig.ManualOverride = tostring(data.Region.ManualOverride or "Auto")
+		if RegionConfig.ManualOverride == "Auto" then
+			applyCountryCode(data.Region.CountryCode or detectRegionFromService())
+		else
+			applyCountryCode(RegionConfig.ManualOverride)
+		end
+	end
+
+	if type(data.Performance) == "table" then
+		setFloatingStatsVisible(data.Performance.FloatingStats ~= false)
+		setFullBright(data.Performance.FullBright == true)
+		if data.Performance.FPSBoost == true then
+			applyFPSBoost()
+		end
+	end
+
+	setTeamCheck(Config.TeamCheck or AimConfig.TeamCheck)
+	syncAllUIFromState()
+end
+
+local function saveConfigByName(rawName)
+	local name = sanitizeConfigName(rawName)
+	local payload = serializeCurrentConfig()
+	local json = HttpService:JSONEncode(payload)
+
+	if hasFileSystem then
+		ensureConfigFolders()
+		local path = ConfigSystem.ConfigsFolder .. "/" .. name .. ".json"
+		local okWrite = pcall(writefile, path, json)
+		if not okWrite then
+			ConfigSystem.MemoryStore[name] = json
+		end
+	else
+		ConfigSystem.MemoryStore[name] = json
+	end
+
+	ConfigSystem.SelectedConfig = name
+	return name
+end
+
+local function loadConfigByName(name)
+	if not name or name == "" then return false end
+	local json = nil
+
+	if hasFileSystem then
+		local path = ConfigSystem.ConfigsFolder .. "/" .. name .. ".json"
+		if isfile(path) then
+			local okRead, content = pcall(readfile, path)
+			if okRead then
+				json = content
+			end
+		end
+	end
+
+	if not json then
+		json = ConfigSystem.MemoryStore[name]
+	end
+
+	if not json then return false end
+
+	local okDecode, decoded = pcall(function()
+		return HttpService:JSONDecode(json)
+	end)
+
+	if okDecode and type(decoded) == "table" then
+		applyLoadedData(decoded)
+		return true
+	end
+	return false
+end
+
+local function deleteConfigByName(name)
+	if not name or name == "" then return false end
+	local deleted = false
+
+	if hasFileSystem then
+		local path = ConfigSystem.ConfigsFolder .. "/" .. name .. ".json"
+		if isfile(path) then
+			deleted = pcall(delfile, path)
+		end
+	end
+
+	if ConfigSystem.MemoryStore[name] then
+		ConfigSystem.MemoryStore[name] = nil
+		deleted = true
+	end
+
+	return deleted
+end
+
+RunService.Stepped:Connect(function()
+	if PlayerConfig.Noclip then
+		local char = LocalPlayer.Character
+		if char then
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") and part.CanCollide then
+					part.CanCollide = false
+				end
+			end
+		end
+	end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.3)
+	if PlayerConfig.Fly then
+		startFly()
+	end
+end)
+
+-- Contador de FPS e Ping (atualiza a cada 0.5s sem sobrecarregar)
+local fpsAccumFrames = 0
+local fpsAccumTime = 0
+
+RunService.RenderStepped:Connect(function(dt)
+	fpsAccumFrames += 1
+	fpsAccumTime += dt
+	if fpsAccumTime >= 0.5 then
+		PerfConfig.CurrentFPS = math.clamp(math.floor((fpsAccumFrames / fpsAccumTime) + 0.5), 1, 999)
+		PerfConfig.CurrentPing = getCurrentPingMs()
+		fpsAccumFrames = 0
+		fpsAccumTime = 0
+		updateFloatingStatsText()
+		updateRegionParagraphs()
+	end
+
+	if StatsFloatingButton then
+		local stroke = StatsFloatingButton:FindFirstChildOfClass("UIStroke")
+		if stroke then
+			stroke.Color = Config.AccentColor
+		end
+	end
+end)
+
+-- Loop principal com prioridade alta para manter a mira grudada firme sem tremer
+RunService:BindToRenderStep("RykoHub_MainLoop", Enum.RenderPriority.Camera.Value + 1, function()
+	local viewport = Camera.ViewportSize
+	local screenCenter = Vector2.new(viewport.X * 0.5, viewport.Y * 0.5)
+	local origin = Config.TracerOriginBottom
+		and Vector2.new(viewport.X * 0.5, viewport.Y)
+		or screenCenter
+
+	-- Atualiza FOV Circle
+	if AimConfig.Enabled and AimConfig.ShowFOV then
+		fovCircle.Position = screenCenter
+		fovCircle.Radius = AimConfig.FOVRadius
+		fovCircle.Color = Config.AccentColor
+		fovCircle.Visible = true
+	else
+		fovCircle.Visible = false
+	end
+
+	-- Atualiza ESP
+	for player, data in pairs(ESPObjects) do
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+		local sameTeam = Config.TeamCheck and player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team
+
+		if Config.Enabled and not sameTeam and root and hum and hum.Health > 0 then
+			local dist = (Camera.CFrame.Position - root.Position).Magnitude
+			local pos, onScreen = Camera:WorldToViewportPoint(root.Position)
+
+			if onScreen and dist <= Config.MaxDistance then
+				local top = Camera:WorldToViewportPoint(root.Position + Vector3.new(0, 3, 0))
+				local bottom = Camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3.5, 0))
+				local height = math.max(12, math.abs(top.Y - bottom.Y))
+				local width = height * 0.6
+
+				local boxX = pos.X - width * 0.5
+				local boxY = pos.Y - height * 0.5
+
+				if Config.Boxes then
+					data.Box.Size = Vector2.new(width, height)
+					data.Box.Position = Vector2.new(boxX, boxY)
+					data.Box.Color = Config.AccentColor
+					data.Box.Visible = true
+				else
+					data.Box.Visible = false
+				end
+
+				if Config.Names or Config.Distance then
+					local info = {}
+					if Config.Names then table.insert(info, player.DisplayName) end
+					if Config.Distance then table.insert(info, math.floor(dist) .. "m") end
+
+					data.Label.Text = table.concat(info, " | ")
+					data.Label.Position = Vector2.new(pos.X, boxY - 16)
+					data.Label.Visible = true
+				else
+					data.Label.Visible = false
+				end
+
+				if Config.HealthBar and hum.MaxHealth > 0 then
+					local ratio = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+					local barWidth = 4
+					local barX = boxX - barWidth - 4
+					local fillHeight = height * ratio
+					local fillY = boxY + (height - fillHeight)
+
+					data.HealthOutline.Size = Vector2.new(barWidth + 2, height + 2)
+					data.HealthOutline.Position = Vector2.new(barX - 1, boxY - 1)
+					data.HealthOutline.Visible = true
+
+					data.HealthFill.Size = Vector2.new(barWidth, math.max(1, fillHeight))
+					data.HealthFill.Position = Vector2.new(barX, fillY)
+					data.HealthFill.Color = getHealthColor(ratio)
+					data.HealthFill.Visible = true
+				else
+					data.HealthOutline.Visible = false
+					data.HealthFill.Visible = false
+				end
+
+				if Config.Tracers then
+					data.Tracer.From = origin
+					data.Tracer.To = Vector2.new(pos.X, boxY + height)
+					data.Tracer.Color = Config.AccentColor
+					data.Tracer.Visible = true
+				else
+					data.Tracer.Visible = false
+				end
+			else
+				hideESP(data)
+			end
+		else
+			hideESP(data)
+		end
+	end
+
+	-- Atualiza Aimbot com lock persistente
+	if AimConfig.Enabled and AimConfig.LockActive then
+		if not isPlayerValidTarget(LockedTarget) then
+			LockedTarget = findBestTargetInFOV(screenCenter)
+		end
+
+		if LockedTarget and LockedTarget.Character then
+			local aimPos, checkPart = getAimTargetData(LockedTarget.Character, AimConfig.TargetPart, screenCenter)
+			if aimPos and isPositionVisible(aimPos, checkPart, LockedTarget.Character) then
+				Camera.CameraType = Enum.CameraType.Custom
+				local camPos = Camera.CFrame.Position
+				local desiredCFrame = CFrame.lookAt(camPos, aimPos)
+				local alpha = math.clamp(AimConfig.Smoothness, 0.05, 1)
+
+				if alpha >= 0.98 then
+					Camera.CFrame = desiredCFrame
+				else
+					Camera.CFrame = Camera.CFrame:Lerp(desiredCFrame, alpha)
+				end
+			else
+				LockedTarget = findBestTargetInFOV(screenCenter)
+			end
+		end
+	else
+		LockedTarget = nil
+	end
+
+	-- Atualiza Fly mobile-friendly
+	if PlayerConfig.Fly then
+		local char = LocalPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if root and hum then
+			if not FlyBV or not FlyBV.Parent then
+				startFly()
+			end
+			if FlyBV and FlyBG then
+				local camCF = Camera.CFrame
+				FlyBG.CFrame = camCF
+
+				local moveDir = hum.MoveDirection
+				if moveDir.Magnitude > 0.05 then
+					local flatLook = Vector3.new(camCF.LookVector.X, 0, camCF.LookVector.Z)
+					local flatRight = Vector3.new(camCF.RightVector.X, 0, camCF.RightVector.Z)
+					if flatLook.Magnitude > 0.001 then flatLook = flatLook.Unit end
+					if flatRight.Magnitude > 0.001 then flatRight = flatRight.Unit end
+
+					local forwardAmount = moveDir:Dot(flatLook)
+					local rightAmount = moveDir:Dot(flatRight)
+					local flyVec = (camCF.LookVector * forwardAmount) + (camCF.RightVector * rightAmount)
+
+					if flyVec.Magnitude > 0.001 then
+						FlyBV.Velocity = flyVec.Unit * PlayerConfig.FlySpeed
+					else
+						FlyBV.Velocity = Vector3.zero
+					end
+				else
+					FlyBV.Velocity = Vector3.zero
+				end
+			end
+		end
+	end
+
+	-- Stats do personagem e teleporte
+	applyHumanoidStats()
+
+	if PlayerConfig.LoopTeleport then
+		local target = getTargetPlayer()
+		if target then
+			teleportToPlayer(target)
+		end
+	end
+
+	if PlayerConfig.Spectate then
+		local target = getTargetPlayer()
+		local targetHum = target and target.Character and target.Character:FindFirstChildOfClass("Humanoid")
+		if targetHum then
+			Camera.CameraType = Enum.CameraType.Custom
+			Camera.CameraSubject = targetHum
+		end
+	end
+end)
+
+-- Interface WindUI
+local Window = WindUI:CreateWindow({
+	Title = "RYKO HUB | FULL",
+	Icon = "crosshair",
+	Author = "RYKO",
+	Folder = "RykoHub_Full",
+	Size = UDim2.fromOffset(510, 375),
+	Transparent = true,
+	Theme = "Dark"
+})
+
+local EspTab = Window:Tab({
+	Title = "Visuals",
+	Icon = "eye"
+})
+
+local AimTab = Window:Tab({
+	Title = "Aimbot",
+	Icon = "crosshair"
+})
+
+local PlayerTab = Window:Tab({
+	Title = "Player",
+	Icon = "user"
+})
+
+local RegionTab = Window:Tab({
+	Title = "Região",
+	Icon = "globe"
+})
+
+local PerfTab = Window:Tab({
+	Title = "FPS & Ping",
+	Icon = "gauge"
+})
+
+local SettingsTab = Window:Tab({
+	Title = "Config",
+	Icon = "sliders"
+})
+
+-- Aba Visuals
+UIRefs.EspEnabled = EspTab:Toggle({
+	Title = "Ativar ESP",
+	Desc = "Liga ou desliga todo o sistema de ESP",
+	Value = Config.Enabled,
+	Callback = function(state)
+		Config.Enabled = state
+	end
+})
+
+UIRefs.EspBoxes = EspTab:Toggle({
+	Title = "Box 2D",
+	Desc = "Contorno em volta dos jogadores",
+	Value = Config.Boxes,
+	Callback = function(state)
+		Config.Boxes = state
+	end
+})
+
+UIRefs.EspHealth = EspTab:Toggle({
+	Title = "Barra de Vida",
+	Desc = "Mostra HP dinâmico ao lado da caixa",
+	Value = Config.HealthBar,
+	Callback = function(state)
+		Config.HealthBar = state
+	end
+})
+
+UIRefs.EspTracers = EspTab:Toggle({
+	Title = "Tracers",
+	Desc = "Linhas apontando para os jogadores",
+	Value = Config.Tracers,
+	Callback = function(state)
+		Config.Tracers = state
+	end
+})
+
+UIRefs.EspNames = EspTab:Toggle({
+	Title = "Nome e Distância",
+	Desc = "Exibe nome e distância acima do alvo",
+	Value = Config.Names,
+	Callback = function(state)
+		Config.Names = state
+		Config.Distance = state
+	end
+})
+
+-- Aba Aimbot
+UIRefs.AimEnabled = AimTab:Toggle({
+	Title = "Ativar Aimbot",
+	Desc = "Exibe o botão AIM LOCK na tela e habilita a mira",
+	Value = AimConfig.Enabled,
+	Callback = function(state)
+		AimConfig.Enabled = state
+		setAimButtonVisible(state)
+	end
+})
+
+UIRefs.AimFOVToggle = AimTab:Toggle({
+	Title = "Mostrar Círculo FOV",
+	Desc = "Desenha a área de detecção no centro da tela",
+	Value = AimConfig.ShowFOV,
+	Callback = function(state)
+		AimConfig.ShowFOV = state
+	end
+})
+
+UIRefs.AimFOVSlider = AimTab:Slider({
+	Title = "Tamanho do FOV",
+	Desc = "Raio do círculo em pixels",
+	Step = 10,
+	Value = {
+		Min = 40,
+		Max = 350,
+		Default = AimConfig.FOVRadius
+	},
+	Callback = function(value)
+		AimConfig.FOVRadius = tonumber(value) or AimConfig.FOVRadius
+	end
+})
+
+UIRefs.AimSmoothSlider = AimTab:Slider({
+	Title = "Firmeza / Smoothness",
+	Desc = "1.0 gruda colado sem soltar; valores menores suavizam",
+	Step = 0.05,
+	Value = {
+		Min = 0.1,
+		Max = 1.0,
+		Default = AimConfig.Smoothness
+	},
+	Callback = function(value)
+		AimConfig.Smoothness = tonumber(value) or AimConfig.Smoothness
+	end
+})
+
+UIRefs.AimPartDropdown = AimTab:Dropdown({
+	Title = "Parte do Alvo",
+	Desc = "Escolha entre Head, Neck, Torso, Arms ou Legs",
+	Values = { "Head", "Neck", "Torso", "Arms", "Legs" },
+	Value = AimConfig.TargetPart,
+	Callback = function(selected)
+		AimConfig.TargetPart = selected
+	end
+})
+
+UIRefs.AimWallToggle = AimTab:Toggle({
+	Title = "Wall Check",
+	Desc = "Só mira em alvos sem parede bloqueando",
+	Value = AimConfig.WallCheck,
+	Callback = function(state)
+		AimConfig.WallCheck = state
+	end
+})
+
+UIRefs.AimTeamToggle = AimTab:Toggle({
+	Title = "Team Check (Aimbot)",
+	Desc = "Ignora jogadores do mesmo time",
+	Value = AimConfig.TeamCheck,
+	Callback = function(state)
+		setTeamCheck(state)
+	end
+})
+
+-- Aba Player
+UIRefs.PlayerFlyToggle = PlayerTab:Toggle({
+	Title = "Fly (Mobile & PC)",
+	Desc = "Voa na direção da câmera usando o analógico",
+	Value = PlayerConfig.Fly,
+	Callback = function(state)
+		PlayerConfig.Fly = state
+		if state then
+			startFly()
+		else
+			stopFly()
+		end
+	end
+})
+
+UIRefs.PlayerFlySlider = PlayerTab:Slider({
+	Title = "Velocidade do Fly",
+	Desc = "Ajusta a velocidade de voo",
+	Step = 5,
+	Value = {
+		Min = 20,
+		Max = 250,
+		Default = PlayerConfig.FlySpeed
+	},
+	Callback = function(value)
+		PlayerConfig.FlySpeed = tonumber(value) or 60
+	end
+})
+
+UIRefs.PlayerNoclipToggle = PlayerTab:Toggle({
+	Title = "Noclip",
+	Desc = "Atravessa paredes e objetos",
+	Value = PlayerConfig.Noclip,
+	Callback = function(state)
+		PlayerConfig.Noclip = state
+		if not state then
+			setNoclipState(false)
+		end
+	end
+})
+
+local initialPlayers = getPlayerNames()
+PlayerConfig.SelectedPlayer = initialPlayers[1]
+
+local PlayerDropdown = PlayerTab:Dropdown({
+	Title = "Selecionar Jogador",
+	Desc = "Escolha o alvo para teleporte ou spectate",
+	Values = initialPlayers,
+	Value = initialPlayers[1] or "",
+	Callback = function(selected)
+		PlayerConfig.SelectedPlayer = selected
+	end
+})
+
+local function refreshPlayerList()
+	local updated = getPlayerNames()
+	if PlayerDropdown and PlayerDropdown.Refresh then
+		PlayerDropdown:Refresh(updated, updated[1] or "")
+	end
+	if PlayerConfig.SelectedPlayer and not table.find(updated, PlayerConfig.SelectedPlayer) then
+		PlayerConfig.SelectedPlayer = updated[1]
+	end
+end
+
+Players.PlayerAdded:Connect(refreshPlayerList)
+Players.PlayerRemoving:Connect(function(plr)
+	removeESP(plr)
+	refreshPlayerList()
+end)
+
+PlayerTab:Button({
+	Title = "Atualizar Lista de Jogadores",
+	Desc = "Recarrega os jogadores no servidor",
+	Callback = function()
+		refreshPlayerList()
+	end
+})
+
+PlayerTab:Button({
+	Title = "Teleportar até o Jogador",
+	Desc = "Teleporta imediatamente para o alvo selecionado",
+	Callback = function()
+		teleportToPlayer(getTargetPlayer())
+	end
+})
+
+PlayerTab:Toggle({
+	Title = "Loop Teleporte",
+	Desc = "Gruda no jogador selecionado continuamente",
+	Value = PlayerConfig.LoopTeleport,
+	Callback = function(state)
+		PlayerConfig.LoopTeleport = state
+	end
+})
+
+PlayerTab:Toggle({
+	Title = "Spectate Jogador",
+	Desc = "Foca a câmera no alvo selecionado",
+	Value = PlayerConfig.Spectate,
+	Callback = function(state)
+		PlayerConfig.Spectate = state
+		if not state then
+			local myHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if myHum then
+				Camera.CameraSubject = myHum
+			end
+		end
+	end
+})
+
+UIRefs.PlayerSpeedToggle = PlayerTab:Toggle({
+	Title = "Ativar WalkSpeed",
+	Desc = "Aplica a velocidade definida abaixo",
+	Value = PlayerConfig.SpeedEnabled,
+	Callback = function(state)
+		PlayerConfig.SpeedEnabled = state
+		if not state then
+			local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if hum then hum.WalkSpeed = 16 end
+		end
+	end
+})
+
+UIRefs.PlayerSpeedSlider = PlayerTab:Slider({
+	Title = "WalkSpeed",
+	Desc = "Velocidade de movimento",
+	Step = 1,
+	Value = {
+		Min = 16,
+		Max = 150,
+		Default = PlayerConfig.WalkSpeed
+	},
+	Callback = function(value)
+		PlayerConfig.WalkSpeed = tonumber(value) or 16
+	end
+})
+
+UIRefs.PlayerJumpToggle = PlayerTab:Toggle({
+	Title = "Ativar JumpPower",
+	Desc = "Aplica a potência de pulo definida abaixo",
+	Value = PlayerConfig.JumpEnabled,
+	Callback = function(state)
+		PlayerConfig.JumpEnabled = state
+		if not state then
+			local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				if hum.UseJumpPower then
+					hum.JumpPower = 50
+				else
+					hum.JumpHeight = 7.2
+				end
+			end
+		end
+	end
+})
+
+UIRefs.PlayerJumpSlider = PlayerTab:Slider({
+	Title = "JumpPower",
+	Desc = "Força do pulo",
+	Step = 2,
+	Value = {
+		Min = 50,
+		Max = 250,
+		Default = PlayerConfig.JumpPower
+	},
+	Callback = function(value)
+		PlayerConfig.JumpPower = tonumber(value) or 50
+	end
+})
+
+-- Aba Região
+UIRefs.RegionStatusParagraph = RegionTab:Paragraph({
+	Title = "Status da Região",
+	Desc = "Carregando informações da região..."
+})
+
+RegionTab:Button({
+	Title = "Atualizar Região",
+	Desc = "Reconsulta sua região atual e atualiza FPS e Ping",
+	Callback = function()
+		refreshRegion(true)
+	end
+})
+
+UIRefs.RegionOverrideDropdown = RegionTab:Dropdown({
+	Title = "Corrigir / Definir Região",
+	Desc = "Se a região vier errada, escolha o país correto aqui",
+	Values = ManualRegionOptions,
+	Value = "Auto",
+	Callback = function(selected)
+		if isSyncingUI then return end
+		local code = extractCodeFromOption(selected)
+		RegionConfig.ManualOverride = code
+		if code == "Auto" then
+			refreshRegion(false)
+		else
+			applyCountryCode(code)
+		end
+	end
+})
+
+-- Aba FPS & Ping
+UIRefs.PerfMonitorParagraph = PerfTab:Paragraph({
+	Title = "Monitor em Tempo Real",
+	Desc = "Calculando FPS e Ping..."
+})
+
+UIRefs.PerfFloatingToggle = PerfTab:Toggle({
+	Title = "Botão Flutuante de FPS & Ping",
+	Desc = "Mostra um botão móvel arrastável na tela com FPS e Ping",
+	Value = PerfConfig.FloatingStats,
+	Callback = function(state)
+		setFloatingStatsVisible(state)
+	end
+})
+
+PerfTab:Button({
+	Title = "FPS Optimizer / Boost",
+	Desc = "Reduz efeitos pesados, sombras e melhora o desempenho no mobile",
+	Callback = function()
+		applyFPSBoost()
+		if WindUI and WindUI.Notify then
+			pcall(function()
+				WindUI:Notify({
+					Title = "FPS Boost Aplicado",
+					Content = "Partículas, sombras e gráficos pesados otimizados!",
+					Duration = 3
+				})
+			end)
+		end
+	end
+})
+
+UIRefs.PerfFullBrightToggle = PerfTab:Toggle({
+	Title = "Full Bright",
+	Desc = "Ilumina toda a área e remove sombras escuras",
+	Value = PerfConfig.FullBright,
+	Callback = function(state)
+		setFullBright(state)
+	end
+})
+
+-- Aba Config (Gerenciador de Presets + Ajustes Gerais)
+SettingsTab:Input({
+	Title = "Nome da Config",
+	Desc = "Digite o nome para salvar seu preset",
+	Placeholder = "Ex: Legit, Rage, PvP...",
+	Value = ConfigSystem.InputName,
+	Callback = function(text)
+		ConfigSystem.InputName = text
+	end
+})
+
+local savedNames = getSavedConfigNames()
+ConfigSystem.SelectedConfig = savedNames[1]
+
+local SavedConfigDropdown = SettingsTab:Dropdown({
+	Title = "Configs Salvas",
+	Desc = "Selecione uma config para carregar ou deletar",
+	Values = savedNames,
+	Value = savedNames[1] or "",
+	Callback = function(selected)
+		ConfigSystem.SelectedConfig = selected
+	end
+})
+
+local function refreshConfigDropdown(preferName)
+	local updated = getSavedConfigNames()
+	local target = (preferName and table.find(updated, preferName) and preferName) or updated[1] or ""
+	ConfigSystem.SelectedConfig = (target ~= "" and target) or nil
+
+	if SavedConfigDropdown and SavedConfigDropdown.Refresh then
+		pcall(function()
+			SavedConfigDropdown:Refresh(updated, target)
+		end)
+	end
+end
+
+SettingsTab:Button({
+	Title = "Salvar Config",
+	Desc = "Salva todas as opções atuais com o nome digitado acima",
+	Callback = function()
+		local savedName = saveConfigByName(ConfigSystem.InputName)
+		refreshConfigDropdown(savedName)
+		if WindUI and WindUI.Notify then
+			pcall(function()
+				WindUI:Notify({
+					Title = "Config Salva",
+					Content = "Preset '" .. savedName .. "' salvo com sucesso!",
+					Duration = 3
+				})
+			end)
+		end
+	end
+})
+
+SettingsTab:Button({
+	Title = "Carregar Config",
+	Desc = "Aplica a config selecionada no dropdown",
+	Callback = function()
+		local target = ConfigSystem.SelectedConfig
+		if loadConfigByName(target) then
+			if WindUI and WindUI.Notify then
+				pcall(function()
+					WindUI:Notify({
+						Title = "Config Carregada",
+						Content = "Preset '" .. tostring(target) .. "' aplicado!",
+						Duration = 3
+					})
+				end)
+			end
+		end
+	end
+})
+
+SettingsTab:Button({
+	Title = "Deletar Config",
+	Desc = "Apaga permanentemente a config selecionada",
+	Callback = function()
+		local target = ConfigSystem.SelectedConfig
+		if deleteConfigByName(target) then
+			refreshConfigDropdown(nil)
+			if WindUI and WindUI.Notify then
+				pcall(function()
+					WindUI:Notify({
+						Title = "Config Deletada",
+						Content = "Preset '" .. tostring(target) .. "' removido.",
+						Duration = 3
+					})
+				end)
+			end
+		end
+	end
+})
+
+UIRefs.ConfigTeamToggle = SettingsTab:Toggle({
+	Title = "Team Check",
+	Desc = "Ignora jogadores do mesmo time no ESP e Aimbot",
+	Value = Config.TeamCheck,
+	Callback = function(state)
+		setTeamCheck(state)
+	end
+})
+
+SettingsTab:Button({
+	Title = "Habilitar Team Check",
+	Desc = "Ativa a verificação de time para ESP e Aimbot",
+	Callback = function()
+		setTeamCheck(true)
+	end
+})
+
+SettingsTab:Button({
+	Title = "Desabilitar Team Check",
+	Desc = "Desativa a verificação de time para ESP e Aimbot",
+	Callback = function()
+		setTeamCheck(false)
+	end
+})
+
+UIRefs.ConfigMaxDistSlider = SettingsTab:Slider({
+	Title = "Distância Máxima",
+	Desc = "Limite em studs para renderizar o ESP",
+	Step = 50,
+	Value = {
+		Min = 100,
+		Max = 5000,
+		Default = Config.MaxDistance
+	},
+	Callback = function(value)
+		Config.MaxDistance = tonumber(value) or Config.MaxDistance
+	end
+})
+
+UIRefs.ConfigColorPicker = SettingsTab:Colorpicker({
+	Title = "Cor do ESP",
+	Desc = "Cor de destaque para Box, Tracer e FOV",
+	Default = Config.AccentColor,
+	Callback = function(color)
+		Config.AccentColor = color
+	end
+})
+
+-- Inicializa detecção da região ao abrir o script
+task.spawn(function()
+	refreshRegion(false)
+	PerfConfig.CurrentPing = getCurrentPingMs()
+	updateFloatingStatsText()
+	updateRegionParagraphs()
+end)
